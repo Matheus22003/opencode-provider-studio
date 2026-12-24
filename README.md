@@ -45,6 +45,7 @@ OpenCode already has `/connect` to connect accounts and API keys and `/models` t
 | Add model | new key in `providers.<id>.models` |
 | Edit model | name, type, `modelID`, context, output, tools and variants |
 | Hide / show model | `"disabled": true` (disappears from the picker without losing its config) |
+| Batch actions | tick several models in a provider to hide, show or delete them all at once (one write, one backup, one reload) |
 | Delete model | removes the key from `models` |
 | Pick default model | `model` field at the top of the file |
 | Backups | automatic copy before every write, restorable from the UI |
@@ -163,7 +164,7 @@ On Windows the binary is at `target\release\opencode-provider-studio.exe`.
 | `--dry-run` | simulate: validate and show the result without writing anything |
 | `-h, --help` | print the help |
 
-In-app shortcuts: `F5` re-reads the file from disk; `Esc` closes the open dialog.
+Writes and `opencode reload` run in the background, so the window never freezes while OpenCode reloads. In-app shortcuts: `F5` re-reads the file from disk; `Esc` closes the open dialog (or clears the batch selection).
 
 ### Rust structure
 

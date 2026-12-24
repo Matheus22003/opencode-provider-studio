@@ -9,7 +9,9 @@ use icons::Icon;
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, RichText, Stroke, Ui};
 use studio_core::config_file::resolve_config_path;
 use studio_core::domain::{MODEL_TYPES, ModelInput, ProviderInput, VariantInput, model_type_label};
-use studio_core::store::{AccountInfo, BackupEntry, MutationResult, ReloadResult, Snapshot, Store};
+use studio_core::store::{
+    AccountInfo, BackupEntry, MutationResult, ProviderAccounts, ReloadResult, Snapshot, Store,
+};
 use studio_core::{ErrorCode, StudioError};
 
 const APP_TITLE: &str = "OpenCode Provider Studio";
@@ -96,7 +98,34 @@ struct ConfirmState {
 enum ConfirmAction {
     DeleteProvider(String),
     DeleteModel(String, String),
+    DeleteModels(String, Vec<String>),
     RestoreBackup(String),
+}
+
+/// Ações em lote sobre os modelos selecionados de um provedor.
+enum BatchAction {
+    Hide(Vec<String>),
+    Show(Vec<String>),
+    Delete(Vec<String>),
+    Clear,
+}
+
+/// Como a recarga concluída deve ser anunciada.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadNotice {
+    /// Recarga automática depois de gravar: só avisa se falhar.
+    Auto,
+    /// Botão "Recarregar OpenCode": avisa sucesso e falha.
+    Manual,
+}
+
+/// Mensagens que chegam das threads de fundo (recarga do OpenCode e contas do /connect).
+enum BackgroundMsg {
+    Reload {
+        result: ReloadResult,
+        notice: ReloadNotice,
+    },
+    Accounts(Option<Vec<ProviderAccounts>>),
 }
 
 enum Modal {
@@ -133,6 +162,23 @@ impl Clone for Notice {
 
 struct StudioApp {
     store: Store,
+    /// Cópia do contexto do egui, para threads de fundo pedirem repaint.
+    ctx: Option<egui::Context>,
+    /// Últimas contas do /connect conhecidas (consultadas em segundo plano).
+    accounts: Vec<ProviderAccounts>,
+    accounts_loading: bool,
+    /// Se o app dispara `opencode reload` automaticamente depois de gravar.
+    auto_reload: bool,
+    reloading: bool,
+    reload_again: bool,
+    reload_again_notice: Option<ReloadNotice>,
+    /// Uma gravação aconteceu e precisa disparar a recarga.
+    wants_reload: bool,
+    last_reload: Option<ReloadResult>,
+    /// Modelos marcados para ações em lote: (provedor, modelo).
+    selected: std::collections::HashSet<(String, String)>,
+    bg_tx: std::sync::mpsc::Sender<BackgroundMsg>,
+    bg_rx: std::sync::mpsc::Receiver<BackgroundMsg>,
     config_path_display: String,
     snapshot: Option<Snapshot>,
     load_error: Option<String>,
@@ -168,16 +214,17 @@ fn main() {
         i += 1;
     }
     let config_path = resolve_config_path(config_arg.as_deref());
-    let mut store = Store::new(config_path);
+    // O Store nunca chama `opencode reload` durante a gravação: o app agenda a recarga
+    // numa thread de fundo para a janela nunca travar esperando o processo externo.
+    let auto_reload = !args.iter().any(|a| a == "--no-reload");
+    let mut store = Store::new(config_path).with_no_reload(true);
     if args.iter().any(|a| a == "--no-backup") {
         store = store.with_backup(false);
     }
     if args.iter().any(|a| a == "--dry-run") {
         store = store.with_dry_run(true);
     }
-    if args.iter().any(|a| a == "--no-reload") {
-        store = store.with_no_reload(true);
-    }
+    let (bg_tx, bg_rx) = std::sync::mpsc::channel();
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -189,6 +236,18 @@ fn main() {
     let app = StudioApp {
         config_path_display: store.config_path.display().to_string(),
         store,
+        ctx: None,
+        accounts: Vec::new(),
+        accounts_loading: false,
+        auto_reload,
+        reloading: false,
+        reload_again: false,
+        reload_again_notice: None,
+        wants_reload: false,
+        last_reload: None,
+        selected: std::collections::HashSet::new(),
+        bg_tx,
+        bg_rx,
         snapshot: None,
         load_error: None,
         filter: Filter::All,
@@ -223,18 +282,10 @@ impl StudioApp {
     // ---------------- carregamento ----------------
 
     fn load(&mut self) {
-        match self.store.snapshot() {
-            Ok(snap) => {
-                self.config_path_display = snap.path.display().to_string();
-                let ids: std::collections::HashSet<String> = snap
-                    .summary
-                    .providers
-                    .iter()
-                    .map(|p| p.id.clone())
-                    .collect();
-                self.open.retain(|id| ids.contains(id));
-                self.show_all.retain(|id| ids.contains(id));
-                self.snapshot = Some(snap);
+        match self.store.snapshot_local() {
+            Ok(mut snap) => {
+                snap.accounts = self.accounts.clone();
+                self.apply_snapshot(snap);
                 self.load_error = None;
             }
             Err(error) => {
@@ -246,6 +297,27 @@ impl StudioApp {
                 });
             }
         }
+    }
+
+    /// Troca o snapshot atual, mantendo só os estados de UI que ainda fazem sentido
+    /// (provedores expandidos, modelos à mostra e seleção em lote).
+    fn apply_snapshot(&mut self, snap: Snapshot) {
+        self.config_path_display = snap.path.display().to_string();
+        let ids: std::collections::HashSet<String> = snap
+            .summary
+            .providers
+            .iter()
+            .map(|p| p.id.clone())
+            .collect();
+        self.open.retain(|id| ids.contains(id));
+        self.show_all.retain(|id| ids.contains(id));
+        self.selected.retain(|(provider_id, model_id)| {
+            snap.summary
+                .providers
+                .iter()
+                .any(|p| &p.id == provider_id && p.models.iter().any(|m| &m.id == model_id))
+        });
+        self.snapshot = Some(snap);
     }
 
     fn toast(&mut self, kind: ToastKind, title: impl Into<String>, message: impl Into<String>) {
@@ -272,8 +344,8 @@ impl StudioApp {
             .unwrap_or_default()
     }
 
-    /// Aplica uma mutação concluída: atualiza snapshot, mostrat toast/notas.
-    fn apply_mutation(&mut self, title: &str, result: MutationResult) {
+    /// Aplica uma mutação concluída: atualiza snapshot, mostra toast/notas e agenda a recarga.
+    fn apply_mutation(&mut self, title: &str, mut result: MutationResult) {
         let report = result.report.clone();
         let mut lines: Vec<String> = Vec::new();
         if let Some(path) = &report.backup_path {
@@ -284,26 +356,134 @@ impl StudioApp {
             lines.push(format!("Backup criado: {name}"));
         }
         lines.extend(report.notes.iter().cloned());
-        let snap = result.snapshot.clone();
-        self.snapshot = Some(snap);
+        result.snapshot.accounts = self.accounts.clone();
+        self.apply_snapshot(result.snapshot);
         self.load_error = None;
-
-        if !report.reload.ok && !report.reload.skipped {
-            self.toast(
-                ToastKind::Error,
-                "Gravado, mas a recarga falhou",
-                format!(
-                    "{title}\nArquivo salvo. Rode \"opencode reload\" no terminal.\n{}",
-                    report.reload.message
-                ),
-            );
-        } else {
-            self.toast(ToastKind::Success, title, lines.join("\n"));
-        }
+        self.last_reload = None;
+        self.toast(ToastKind::Success, title, lines.join("\n"));
         if !report.notes.is_empty() {
             self.notice = Some(Notice {
                 text: report.notes.join(" "),
             });
+        }
+        if !self.store.dry_run && self.auto_reload {
+            self.wants_reload = true;
+        }
+    }
+
+    // ---------------- segundo plano (recarga e contas) ----------------
+
+    /// Dispara `opencode reload` numa thread de fundo: a janela continua respondendo.
+    fn spawn_reload(&mut self, notice: ReloadNotice) {
+        if self.store.dry_run || !self.auto_reload {
+            return;
+        }
+        if self.reloading {
+            // Já existe uma recarga rodando: agenda outra para logo depois.
+            self.reload_again = true;
+            let pending = self.reload_again_notice.unwrap_or(ReloadNotice::Auto);
+            self.reload_again_notice = Some(
+                if notice == ReloadNotice::Manual || pending == ReloadNotice::Manual {
+                    ReloadNotice::Manual
+                } else {
+                    ReloadNotice::Auto
+                },
+            );
+            return;
+        }
+        self.reloading = true;
+        let store = self.store.clone();
+        let tx = self.bg_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let result = store.reload_opencode();
+            let _ = tx.send(BackgroundMsg::Reload { result, notice });
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Consulta `opencode auth list` em segundo plano para o indicador de contas.
+    fn refresh_accounts(&mut self) {
+        if self.accounts_loading {
+            return;
+        }
+        self.accounts_loading = true;
+        let store = self.store.clone();
+        let tx = self.bg_tx.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let accounts = store.refresh_accounts();
+            let _ = tx.send(BackgroundMsg::Accounts(accounts));
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// Recolhe resultados das threads de fundo (não bloqueia).
+    fn pump_background(&mut self) {
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            match msg {
+                BackgroundMsg::Reload { result, notice } => {
+                    self.reloading = false;
+                    self.last_reload = Some(result.clone());
+                    match notice {
+                        ReloadNotice::Auto => {
+                            if !result.ok && !result.skipped {
+                                self.toast(
+                                    ToastKind::Error,
+                                    "Gravado, mas a recarga falhou",
+                                    format!(
+                                        "Arquivo salvo. Rode \"opencode reload\" no terminal.\n{}",
+                                        result.message
+                                    ),
+                                );
+                            }
+                        }
+                        ReloadNotice::Manual => {
+                            if result.ok {
+                                self.toast(
+                                    ToastKind::Success,
+                                    "OpenCode recarregado",
+                                    result.message.clone(),
+                                );
+                            } else {
+                                self.toast(
+                                    ToastKind::Error,
+                                    "Recarga não concluída",
+                                    format!(
+                                        "{}\nRode /reload dentro do OpenCode ou verifique se o comando opencode está no PATH.",
+                                        result.message
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    if self.reload_again {
+                        self.reload_again = false;
+                        let next = self
+                            .reload_again_notice
+                            .take()
+                            .unwrap_or(ReloadNotice::Auto);
+                        self.spawn_reload(next);
+                    }
+                }
+                BackgroundMsg::Accounts(accounts) => {
+                    self.accounts_loading = false;
+                    if let Some(list) = accounts {
+                        self.accounts = list;
+                        if let Some(snap) = self.snapshot.as_mut() {
+                            snap.accounts = self.accounts.clone();
+                        }
+                    }
+                }
+            }
+        }
+        if self.wants_reload && !self.store.dry_run && self.auto_reload {
+            self.wants_reload = false;
+            self.spawn_reload(ReloadNotice::Auto);
         }
     }
 
@@ -332,6 +512,20 @@ impl StudioApp {
         false
     }
 
+    /// Trata erro de uma ação direta (fora de modal): conflito recarrega, o resto vira toast.
+    fn report_action_error(&mut self, error: StudioError, title: &str) {
+        if error.code == ErrorCode::Conflict {
+            self.load();
+            self.toast(
+                ToastKind::Error,
+                "O arquivo mudou enquanto você editava",
+                error.message,
+            );
+        } else {
+            self.toast(ToastKind::Error, title, error.message);
+        }
+    }
+
     // ---------------- operações ----------------
 
     fn toggle_provider(&mut self, id: &str, enabled: bool) {
@@ -349,22 +543,7 @@ impl StudioApp {
         };
         match self.store.set_provider_enabled(id, enabled, &hash) {
             Ok(result) => self.apply_mutation(&title, result),
-            Err(error) => {
-                if error.code == ErrorCode::Conflict {
-                    self.load();
-                    self.toast(
-                        ToastKind::Error,
-                        "O arquivo mudou enquanto você editava",
-                        error.message,
-                    );
-                } else {
-                    self.toast(
-                        ToastKind::Error,
-                        "Não foi possível alterar o provedor",
-                        error.message,
-                    );
-                }
-            }
+            Err(error) => self.report_action_error(error, "Não foi possível alterar o provedor"),
         }
     }
 
@@ -380,22 +559,40 @@ impl StudioApp {
             .set_model_disabled(provider_id, model_id, !currently_disabled, &hash)
         {
             Ok(result) => self.apply_mutation(&title, result),
-            Err(error) => {
-                if error.code == ErrorCode::Conflict {
-                    self.load();
-                    self.toast(
-                        ToastKind::Error,
-                        "O arquivo mudou enquanto você editava",
-                        error.message,
-                    );
+            Err(error) => self.report_action_error(error, "Não foi possível alterar o modelo"),
+        }
+    }
+
+    // ---------------- seleção em lote ----------------
+
+    /// Oculta ou mostra em lote (uma gravação, um backup, uma recarga).
+    fn batch_hide(&mut self, provider_id: &str, ids: Vec<String>, hide: bool) {
+        if ids.is_empty() {
+            return;
+        }
+        let hash = self.hash();
+        match self
+            .store
+            .set_models_disabled(provider_id, &ids, hide, &hash)
+        {
+            Ok(result) => {
+                let n = ids.len();
+                let title = if hide {
+                    format!(
+                        "{n} modelo{} ocultado{}",
+                        if n == 1 { "" } else { "s" },
+                        if n == 1 { "" } else { "s" }
+                    )
                 } else {
-                    self.toast(
-                        ToastKind::Error,
-                        "Não foi possível alterar o modelo",
-                        error.message,
-                    );
-                }
+                    format!(
+                        "{n} modelo{} voltou a aparecer",
+                        if n == 1 { "" } else { "s" }
+                    )
+                };
+                self.selected.retain(|(pid, _)| pid != provider_id);
+                self.apply_mutation(&title, result);
             }
+            Err(error) => self.report_action_error(error, "Não foi possível alterar os modelos"),
         }
     }
 
@@ -532,6 +729,20 @@ impl StudioApp {
                     .delete_model(provider_id, model_id, &hash)
                     .map(|r| Some((format!("Modelo \u{201c}{model_id}\u{201d} excluído"), r)))
             }
+            ConfirmAction::DeleteModels(provider_id, ids) => {
+                let hash = self.hash();
+                let n = ids.len();
+                self.store.delete_models(provider_id, ids, &hash).map(|r| {
+                    Some((
+                        format!(
+                            "{n} modelo{} excluído{}",
+                            if n == 1 { "" } else { "s" },
+                            if n == 1 { "" } else { "s" }
+                        ),
+                        r,
+                    ))
+                })
+            }
             ConfirmAction::RestoreBackup(name) => {
                 let hash = self.hash();
                 self.store
@@ -592,8 +803,11 @@ impl eframe::App for StudioApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if !self.startup_done {
             self.startup_done = true;
+            self.ctx = Some(ctx.clone());
             self.load();
+            self.refresh_accounts();
         }
+        self.pump_background();
         // Remove toasts expirados
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -607,6 +821,13 @@ impl eframe::App for StudioApp {
         // Atalho F5: reler arquivo
         if ctx.input(|i| i.key_pressed(egui::Key::F5)) {
             self.load();
+        }
+        // Esc: fecha modal; se não há modal, limpa a seleção em lote
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && matches!(self.modal, Modal::None)
+            && !self.selected.is_empty()
+        {
+            self.selected.clear();
         }
         if self.modal_escape(ctx) {
             // já fechado
@@ -657,17 +878,30 @@ impl StudioApp {
         ui.horizontal(|ui| {
             // marca
             let (rect, _) = ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::hover());
-            ui.painter().rect_filled(rect, CornerRadius::same(8), theme::ACCENT);
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(8), theme::ACCENT);
             let stroke = Stroke::new(2.4_f32, Color32::WHITE);
             let y = rect.center().y;
             let x0 = rect.center().x - 8.0;
-            ui.painter().line_segment([egui::pos2(x0, y - 6.0), egui::pos2(x0 + 16.0, y - 6.0)], stroke);
-            ui.painter().line_segment([egui::pos2(x0, y), egui::pos2(x0 + 10.0, y)], stroke);
-            ui.painter().line_segment([egui::pos2(x0, y + 6.0), egui::pos2(x0 + 13.0, y + 6.0)], stroke);
+            ui.painter().line_segment(
+                [egui::pos2(x0, y - 6.0), egui::pos2(x0 + 16.0, y - 6.0)],
+                stroke,
+            );
+            ui.painter()
+                .line_segment([egui::pos2(x0, y), egui::pos2(x0 + 10.0, y)], stroke);
+            ui.painter().line_segment(
+                [egui::pos2(x0, y + 6.0), egui::pos2(x0 + 13.0, y + 6.0)],
+                stroke,
+            );
 
             ui.add_space(6.0);
             ui.vertical(|ui| {
-                ui.label(RichText::new(APP_TITLE).font(theme::title_font()).strong().color(theme::TEXT));
+                ui.label(
+                    RichText::new(APP_TITLE)
+                        .font(theme::title_font())
+                        .strong()
+                        .color(theme::TEXT),
+                );
                 ui.label(
                     RichText::new("Provedores e modelos do OpenCode, sem editar JSON na mão")
                         .font(theme::small_font())
@@ -677,34 +911,76 @@ impl StudioApp {
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // atualizar (reler)
-                let refresh = icons::icon_button(ui, Icon::Refresh, "Reler o arquivo de configuração do disco");
+                let refresh = icons::icon_button(
+                    ui,
+                    Icon::Refresh,
+                    "Reler o arquivo de configuração do disco",
+                );
                 if refresh.clicked() {
                     self.load();
-                    self.toast(ToastKind::Info, "Lista atualizada", "O arquivo foi relido agora.");
+                    self.refresh_accounts();
+                    self.toast(
+                        ToastKind::Info,
+                        "Lista atualizada",
+                        "O arquivo foi relido agora.",
+                    );
                 }
 
-                if !self.store.dry_run && !self.store.no_reload {
-                    let reload = ui
-                        .add(egui::Button::new(RichText::new("Recarregar OpenCode").font(theme::small_font()).color(theme::TEXT_MUTED)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE))
-                        .on_hover_text("Executa `opencode reload`");
-                    if reload.clicked() {
-                        match self.store.reload_opencode() {
-                            ReloadResult { ok: true, message, .. } => {
-                                self.toast(ToastKind::Success, "OpenCode recarregado", message);
-                            }
-                            ReloadResult { ok: false, message, .. } => {
-                                self.toast(
-                                    ToastKind::Error,
-                                    "Recarga não concluída",
-                                    format!("{message}\nRode /reload dentro do OpenCode ou verifique se o comando opencode está no PATH."),
-                                );
-                            }
+                if !self.store.dry_run && self.auto_reload {
+                    if self.reloading {
+                        ui.add(
+                            egui::Button::new(
+                                RichText::new("Recarregando…")
+                                    .font(theme::small_font())
+                                    .color(theme::TEXT_MUTED),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE),
+                        )
+                        .on_hover_text("Executando `opencode reload` em segundo plano");
+                        ui.add(egui::Spinner::new().size(14.0).color(theme::ACCENT_HOVER));
+                    } else {
+                        let failed = self
+                            .last_reload
+                            .as_ref()
+                            .is_some_and(|r| !r.ok && !r.skipped);
+                        let reload = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new(if failed {
+                                        "Recarregar OpenCode (falhou)"
+                                    } else {
+                                        "Recarregar OpenCode"
+                                    })
+                                    .font(theme::small_font())
+                                    .color(if failed { theme::RED } else { theme::TEXT_MUTED }),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(Stroke::NONE),
+                            )
+                            .on_hover_text(match (&self.last_reload, failed) {
+                                (Some(result), true) => format!(
+                                    "A última recarga falhou: {}\nClique para tentar de novo (roda em segundo plano).",
+                                    result.message
+                                ),
+                                _ => "Executa `opencode reload` em segundo plano, sem travar a janela".to_string(),
+                            });
+                        if reload.clicked() {
+                            self.spawn_reload(ReloadNotice::Manual);
                         }
                     }
                 }
 
                 let backups = ui
-                    .add(egui::Button::new(RichText::new("Backups").font(theme::small_font()).color(theme::TEXT_MUTED)).fill(Color32::TRANSPARENT).stroke(Stroke::NONE))
+                    .add(
+                        egui::Button::new(
+                            RichText::new("Backups")
+                                .font(theme::small_font())
+                                .color(theme::TEXT_MUTED),
+                        )
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE),
+                    )
                     .on_hover_text("Cópias criadas antes de cada gravação");
                 if backups.clicked() {
                     let entries = self.store.list_backups();
@@ -725,7 +1001,17 @@ impl StudioApp {
                 "O arquivo ainda não existe — ele será criado na primeira gravação.".to_string()
             }
             Some(_) => {
-                "Lido do arquivo. Cada gravação cria backup e recarrega o OpenCode.".to_string()
+                if self.reloading {
+                    "Recarregando o OpenCode em segundo plano — pode continuar usando.".to_string()
+                } else if self
+                    .last_reload
+                    .as_ref()
+                    .is_some_and(|r| !r.ok && !r.skipped)
+                {
+                    "Arquivo salvo, mas o OpenCode não recarregou. Rode `opencode reload` ou use /reload dentro dele.".to_string()
+                } else {
+                    "Lido do arquivo. Cada gravação cria backup e recarrega o OpenCode.".to_string()
+                }
             }
             None => "Falha ao ler a configuração.".to_string(),
         };
@@ -1433,58 +1719,202 @@ impl StudioApp {
 
         let show_all =
             self.show_all.contains(&provider.id) || provider.models.len() <= MODEL_PREVIEW;
+        let shown = if show_all {
+            provider.models.len()
+        } else {
+            MODEL_PREVIEW
+        };
+        let shown_ids: Vec<String> = provider
+            .models
+            .iter()
+            .take(shown)
+            .map(|m| m.id.clone())
+            .collect();
+        let selected_ids: Vec<String> = self
+            .selected
+            .iter()
+            .filter(|(pid, mid)| pid == &provider.id && shown_ids.contains(mid))
+            .map(|(_, mid)| mid.clone())
+            .collect();
+        let selected_count = selected_ids.len();
+        let all_selected = selected_count == shown_ids.len();
+        let some_selected = selected_count > 0 && !all_selected;
+
+        // Barra de seleção em lote: marcar todos os visíveis + ações
+        let mut batch_action: Option<BatchAction> = None;
+        Frame::new()
+            .fill(theme::BG)
+            .stroke(Stroke::new(1.0_f32, theme::BORDER))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let mut select_all = all_selected;
+                    let resp = ui
+                        .add(Checkbox::new(&mut select_all).partial(some_selected))
+                        .on_hover_text(if all_selected {
+                            "Desmarcar todos os modelos visíveis"
+                        } else {
+                            "Marcar todos os modelos visíveis"
+                        });
+                    if resp.changed() {
+                        if select_all {
+                            for id in &shown_ids {
+                                self.selected.insert((provider.id.clone(), id.clone()));
+                            }
+                        } else {
+                            self.selected.retain(|(pid, mid)| {
+                                pid != &provider.id || !shown_ids.contains(mid)
+                            });
+                        }
+                    }
+                    ui.label(
+                        RichText::new(if selected_count == 0 {
+                            "Selecionar em lote".to_string()
+                        } else {
+                            format!(
+                                "{selected_count} de {} selecionado{}",
+                                shown_ids.len(),
+                                if selected_count == 1 { "" } else { "s" }
+                            )
+                        })
+                        .font(theme::small_font())
+                        .color(if selected_count == 0 {
+                            theme::TEXT_FAINT
+                        } else {
+                            theme::ACCENT_HOVER
+                        }),
+                    );
+
+                    if selected_count > 0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let delete_btn = egui::Button::new(
+                                RichText::new(format!("Excluir ({selected_count})"))
+                                    .font(theme::tiny_font())
+                                    .color(Color32::from_rgb(0xfc, 0xa5, 0xa5)),
+                            )
+                            .fill(theme::RED_SOFT)
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x7f, 0x35, 0x3a)));
+                            if ui
+                                .add(delete_btn)
+                                .on_hover_text("Excluir os modelos selecionados")
+                                .clicked()
+                            {
+                                batch_action = Some(BatchAction::Delete(selected_ids.clone()));
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Mostrar").font(theme::tiny_font()),
+                                    )
+                                    .fill(theme::BG_SOFT),
+                                )
+                                .on_hover_text("Tirar o disabled: true dos selecionados")
+                                .clicked()
+                            {
+                                batch_action = Some(BatchAction::Show(selected_ids.clone()));
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Ocultar").font(theme::tiny_font()),
+                                    )
+                                    .fill(theme::BG_SOFT),
+                                )
+                                .on_hover_text("Marcar os selecionados como disabled: true")
+                                .clicked()
+                            {
+                                batch_action = Some(BatchAction::Hide(selected_ids.clone()));
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Limpar").font(theme::tiny_font()),
+                                    )
+                                    .fill(Color32::TRANSPARENT),
+                                )
+                                .on_hover_text("Limpar a seleção deste provedor")
+                                .clicked()
+                            {
+                                batch_action = Some(BatchAction::Clear);
+                            }
+                        });
+                    }
+                });
+            });
+        ui.add_space(4.0);
+
+        let mut edit_request: Option<String> = None;
         Frame::new()
             .fill(theme::BG_ELEV)
             .stroke(Stroke::new(1.0_f32, theme::BORDER))
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::symmetric(2, 2))
             .show(ui, |ui| {
-                let shown = if show_all {
-                    provider.models.len()
-                } else {
-                    MODEL_PREVIEW
-                };
                 for (index, model) in provider.models.iter().take(shown).enumerate() {
                     if index > 0 {
                         ui.separator();
                     }
-                    self.model_row_ui(ui, provider, model);
+                    let key = (provider.id.clone(), model.id.clone());
+                    let mut checked = self.selected.contains(&key);
+                    let edit_clicked = self.model_row_ui(ui, provider, model, &mut checked);
+                    if edit_clicked {
+                        edit_request = Some(model.id.clone());
+                    }
+                    if checked != self.selected.contains(&key) {
+                        if checked {
+                            self.selected.insert(key);
+                        } else {
+                            self.selected.remove(&key);
+                        }
+                    }
                 }
             });
-        if !show_all {
-            let remaining = provider.models.len() - MODEL_PREVIEW;
-            if ui
-                .link(
-                    RichText::new(format!(
-                        "Mostrar todos os {} modelos (+{remaining})",
-                        provider.models.len()
-                    ))
-                    .font(theme::small_font())
-                    .color(theme::ACCENT_HOVER),
-                )
-                .clicked()
-            {
-                self.show_all.insert(provider.id.clone());
+        if let Some(model_id) = edit_request {
+            let model = provider.models.iter().find(|m| m.id == model_id);
+            if let Some(model) = model {
+                self.modal = Modal::Model(ModelForm::new(provider, Some(model)));
+            }
+        }
+        if let Some(action) = batch_action {
+            match action {
+                BatchAction::Hide(ids) => self.batch_hide(&provider.id, ids, true),
+                BatchAction::Show(ids) => self.batch_hide(&provider.id, ids, false),
+                BatchAction::Delete(ids) => {
+                    if !ids.is_empty() {
+                        self.modal = Modal::Confirm(confirm_delete_models(provider, &ids));
+                    }
+                }
+                BatchAction::Clear => {
+                    self.selected
+                        .retain(|(pid, mid)| pid != &provider.id || !shown_ids.contains(mid));
+                }
             }
         }
     }
 
+    /// Desenha uma linha de modelo. Devolve `true` se o lápis foi clicado (editar).
     fn model_row_ui(
         &mut self,
         ui: &mut Ui,
         provider: &studio_core::domain::ProviderSummary,
         model: &studio_core::domain::ModelSummary,
-    ) {
-        let fill = if model.disabled {
+        checked: &mut bool,
+    ) -> bool {
+        let fill = if *checked {
+            Color32::from_rgb(0x17, 0x1d, 0x33)
+        } else if model.disabled {
             theme::BG
         } else {
             theme::BG_ELEV
         };
+        let mut edit_clicked = false;
         Frame::new()
             .fill(fill)
             .inner_margin(Margin::symmetric(10, 6))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.add(Checkbox::new(checked));
                     ui.vertical(|ui| {
                         ui.horizontal_wrapped(|ui| {
                             ui.label(
@@ -1555,7 +1985,7 @@ impl StudioApp {
                             self.modal = Modal::Confirm(confirm_delete_model(provider, model));
                         }
                         if icons::icon_button(ui, Icon::Pencil, "Editar modelo").clicked() {
-                            self.modal = Modal::Model(ModelForm::new(provider, Some(model)));
+                            edit_clicked = true;
                         }
                         let (glyph, hover) = if model.disabled {
                             (Icon::Eye, "Mostrar modelo (voltar ao seletor)")
@@ -1568,6 +1998,7 @@ impl StudioApp {
                     });
                 });
             });
+        edit_clicked
     }
 
     fn footer_ui(&mut self, ui: &mut Ui) {
@@ -1577,7 +2008,7 @@ impl StudioApp {
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(
-                    "Alterações gravadas com backup automático e recarregamento do OpenCode.",
+                    "Alterações gravadas com backup automático; o OpenCode recarrega em segundo plano.",
                 )
                 .font(theme::small_font())
                 .color(theme::TEXT_FAINT),
@@ -2412,6 +2843,57 @@ fn confirm_delete_model(
     }
 }
 
+fn confirm_delete_models(
+    provider: &studio_core::domain::ProviderSummary,
+    ids: &[String],
+) -> ConfirmState {
+    let total = ids.len();
+    let hidden = ids
+        .iter()
+        .filter(|id| provider.models.iter().any(|m| &m.id == *id && m.disabled))
+        .count();
+    let mut bullets = vec![
+        "A exclusão em lote cria um único backup e uma única recarga do OpenCode.".to_string(),
+    ];
+    if hidden < total {
+        bullets.insert(
+            0,
+            "Se só quer esconder da seleção sem perder os dados, use “Ocultar” em vez de excluir."
+                .to_string(),
+        );
+    }
+    let max_shown = 12;
+    let lines = vec![
+        format!(
+            "Os seguintes {} modelos serão removidos de providers.{}.models:",
+            total, provider.id
+        ),
+        ids.iter()
+            .take(max_shown)
+            .map(|id| format!("• {id}"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    ];
+    let mut lines = lines;
+    if total > max_shown {
+        lines.push(format!("… e mais {} modelo(s).", total - max_shown));
+    }
+    ConfirmState {
+        title: format!(
+            "Excluir {} modelo{} de \u{201c}{}\u{201d}?",
+            total,
+            if total == 1 { "" } else { "s" },
+            provider.name
+        ),
+        lines,
+        bullets,
+        confirm_label: format!("Excluir {}", if total == 1 { "modelo" } else { "modelos" }),
+        danger: true,
+        action: ConfirmAction::DeleteModels(provider.id.clone(), ids.to_vec()),
+        error: None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Small widgets
 // ---------------------------------------------------------------------------
@@ -2537,6 +3019,77 @@ fn shorten_middle(text: &str, max: usize) -> String {
     let first: String = chars[..head].iter().collect();
     let last: String = chars[chars.len() - tail..].iter().collect();
     format!("{first}…{last}")
+}
+
+/// Caixa de seleção desenhada (funciona em qualquer fonte, com estado parcial).
+struct Checkbox<'a> {
+    checked: &'a mut bool,
+    partial: bool,
+}
+
+impl<'a> Checkbox<'a> {
+    fn new(checked: &'a mut bool) -> Self {
+        Self {
+            checked,
+            partial: false,
+        }
+    }
+    fn partial(mut self, partial: bool) -> Self {
+        self.partial = partial;
+        self
+    }
+}
+
+impl egui::Widget for Checkbox<'_> {
+    fn ui(self, ui: &mut Ui) -> egui::Response {
+        let size = 18.0;
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::click());
+        let rect = rect.shrink(1.0);
+        let visuals = ui.style().interact(&response);
+        let fill = if *self.checked || self.partial {
+            theme::ACCENT
+        } else if response.hovered() {
+            theme::BG_HOVER
+        } else {
+            theme::BG_SOFT
+        };
+        let stroke = if *self.checked || self.partial {
+            Stroke::new(1.0_f32, theme::ACCENT_HOVER)
+        } else if response.hovered() {
+            Stroke::new(1.0_f32, theme::TEXT_MUTED)
+        } else {
+            Stroke::new(1.0_f32, theme::BORDER_STRONG)
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(4),
+            fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        let c = rect.center();
+        if *self.checked {
+            let stroke = Stroke::new(2.0_f32, Color32::WHITE);
+            let pts = vec![
+                egui::pos2(c.x - 4.6, c.y + 0.2),
+                egui::pos2(c.x - 1.4, c.y + 3.4),
+                egui::pos2(c.x + 4.8, c.y - 3.4),
+            ];
+            ui.painter().add(egui::Shape::line(pts, stroke));
+        } else if self.partial {
+            let stroke = Stroke::new(2.0_f32, Color32::WHITE);
+            ui.painter().line_segment(
+                [egui::pos2(c.x - 4.5, c.y), egui::pos2(c.x + 4.5, c.y)],
+                stroke,
+            );
+        }
+        let _ = visuals;
+        if response.clicked() {
+            *self.checked = !*self.checked;
+        }
+        response
+    }
 }
 
 /// Interruptor desenhado (pílula) que devolve se foi clicado.

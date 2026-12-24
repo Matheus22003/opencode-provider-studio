@@ -262,48 +262,59 @@ pub fn set_model_disabled_text(
 ) -> Result<String, StudioError> {
     let doc = parse_config(text, path)?;
     require_model(&doc, provider_id, model_id)?;
-    let model = doc["providers"][provider_id]["models"][model_id].clone();
+    set_models_disabled_text(text, provider_id, &[model_id.to_string()], disabled, path)
+}
 
-    if disabled {
-        if model.get("disabled").and_then(|v| v.as_bool()) == Some(true) {
-            return Ok(text.to_string());
+/// Oculta ou mostra vários modelos de um provedor numa única edição do arquivo
+/// (um parse, uma gravação). Só mexe nos modelos cujo estado realmente muda.
+pub fn set_models_disabled_text(
+    text: &str,
+    provider_id: &str,
+    model_ids: &[String],
+    disabled: bool,
+    path: &Path,
+) -> Result<String, StudioError> {
+    let doc = parse_config(text, path)?;
+    let provider = require_provider(&doc, provider_id)?;
+    let models = provider.get("models").and_then(|m| m.as_object());
+    let mut targets: Vec<String> = Vec::new();
+    for id in model_ids {
+        let Some(entry) = models.and_then(|m| m.get(id.as_str())) else {
+            continue;
+        };
+        let currently_disabled = entry.get("disabled").and_then(|v| v.as_bool()) == Some(true);
+        if currently_disabled != disabled {
+            targets.push(id.clone());
         }
-        return apply_cst(text, path, |root| {
-            if let Some(providers) = providers_object(root)
-                && let Some(provider) = providers.object_value(provider_id)
-                && let Some(models) = provider.object_value("models")
-                && let Some(entry) = models.get(model_id)
-            {
-                let mut updated = entry
-                    .object_value()
-                    .and_then(|o| o.to_serde_value())
-                    .and_then(|v| v.as_object().cloned())
-                    .unwrap_or_default();
-                updated.insert("disabled".into(), serde_json::Value::Bool(true));
-                entry.set_value(serde_to_input(&serde_json::Value::Object(updated)));
-            }
-        });
     }
-
-    if model.get("disabled").and_then(|v| v.as_bool()) != Some(true) {
+    if targets.is_empty() {
         return Ok(text.to_string());
     }
     apply_cst(text, path, |root| {
         if let Some(providers) = providers_object(root)
             && let Some(provider) = providers.object_value(provider_id)
             && let Some(models) = provider.object_value("models")
-            && let Some(entry) = models.get(model_id)
         {
-            let mut updated = entry
-                .object_value()
-                .and_then(|o| o.to_serde_value())
-                .and_then(|v| v.as_object().cloned())
-                .unwrap_or_default();
-            updated.remove("disabled");
-            if updated.is_empty() {
-                entry.set_value(json!({}));
-            } else {
-                entry.set_value(serde_to_input(&serde_json::Value::Object(updated)));
+            for model_id in &targets {
+                let Some(entry) = models.get(model_id) else {
+                    continue;
+                };
+                let mut updated = entry
+                    .object_value()
+                    .and_then(|o| o.to_serde_value())
+                    .and_then(|v| v.as_object().cloned())
+                    .unwrap_or_default();
+                if disabled {
+                    updated.insert("disabled".into(), serde_json::Value::Bool(true));
+                    entry.set_value(serde_to_input(&serde_json::Value::Object(updated)));
+                } else {
+                    updated.remove("disabled");
+                    if updated.is_empty() {
+                        entry.set_value(json!({}));
+                    } else {
+                        entry.set_value(serde_to_input(&serde_json::Value::Object(updated)));
+                    }
+                }
             }
         }
     })
@@ -544,6 +555,57 @@ pub fn remove_model_text(
             && let Some(model) = models.get(model_id)
         {
             model.remove();
+        }
+    })?;
+    let after = parse_config(&next, path)?;
+    let empty = after["providers"][provider_id]
+        .get("models")
+        .and_then(|m| m.as_object())
+        .map(|m| m.is_empty())
+        .unwrap_or(false);
+    if empty {
+        return apply_cst(&next, path, |root| {
+            if let Some(providers) = providers_object(root)
+                && let Some(provider) = providers.object_value(provider_id)
+                && let Some(models) = provider.get("models")
+            {
+                models.remove();
+            }
+        });
+    }
+    Ok(next)
+}
+
+/// Exclui vários modelos de um provedor numa única passada pelo CST. Se `models` ficar
+/// vazio, a propriedade `models` é removida (como na exclusão individual).
+/// IDs inexistentes são ignorados; se nada for removido, devolve o texto original.
+pub fn remove_models_text(
+    text: &str,
+    provider_id: &str,
+    model_ids: &[String],
+    path: &Path,
+) -> Result<String, StudioError> {
+    let doc = parse_config(text, path)?;
+    let provider = require_provider(&doc, provider_id)?;
+    let models = provider.get("models").and_then(|m| m.as_object());
+    let existing: Vec<&str> = model_ids
+        .iter()
+        .filter(|id| models.map(|m| m.contains_key(id.as_str())).unwrap_or(false))
+        .map(|id| id.as_str())
+        .collect();
+    if existing.is_empty() {
+        return Ok(text.to_string());
+    }
+    let next = apply_cst(text, path, |root| {
+        if let Some(providers) = providers_object(root)
+            && let Some(provider) = providers.object_value(provider_id)
+            && let Some(models) = provider.object_value("models")
+        {
+            for model_id in &existing {
+                if let Some(model) = models.get(model_id) {
+                    model.remove();
+                }
+            }
         }
     })?;
     let after = parse_config(&next, path)?;

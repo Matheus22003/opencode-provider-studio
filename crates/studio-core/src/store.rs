@@ -16,6 +16,7 @@ use crate::text::sha256_hex;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 /// Uma conta/conexão salva no `/connect` do OpenCode, só para exibição.
 #[derive(Debug, Clone, Default)]
@@ -80,10 +81,13 @@ pub struct BackupEntry {
 }
 
 /// O que pode ser recarregado: o app nativo usa `opencode reload`; os testes usam um fake.
-pub type ReloadFn = Box<dyn Fn() -> ReloadResult + Send + Sync>;
+pub type ReloadFn = Arc<dyn Fn() -> ReloadResult + Send + Sync>;
 /// Fonte do indicador de contas do `/connect` (normalmente `opencode auth list --format json`).
-pub type AccountsFn = Box<dyn Fn() -> Option<Vec<ProviderAccounts>> + Send + Sync>;
+pub type AccountsFn = Arc<dyn Fn() -> Option<Vec<ProviderAccounts>> + Send + Sync>;
 
+/// `Store` é barato de clonar (`Arc` por dentro): a interface nativa usa clones em
+/// threads de fundo para não travar a janela enquanto o OpenCode recarrega.
+#[derive(Clone)]
 pub struct Store {
     pub config_path: PathBuf,
     pub backup: bool,
@@ -195,18 +199,24 @@ impl Store {
             backup: true,
             dry_run: false,
             no_reload: false,
-            reloader: Box::new(default_reloader),
-            accounts_source: Box::new(probe_accounts),
+            reloader: Arc::new(default_reloader),
+            accounts_source: Arc::new(probe_accounts),
         }
     }
 
-    pub fn with_reloader(mut self, reloader: ReloadFn) -> Self {
-        self.reloader = reloader;
+    pub fn with_reloader(
+        mut self,
+        reloader: impl Fn() -> ReloadResult + Send + Sync + 'static,
+    ) -> Self {
+        self.reloader = Arc::new(reloader);
         self
     }
 
-    pub fn with_accounts(mut self, source: AccountsFn) -> Self {
-        self.accounts_source = source;
+    pub fn with_accounts(
+        mut self,
+        source: impl Fn() -> Option<Vec<ProviderAccounts>> + Send + Sync + 'static,
+    ) -> Self {
+        self.accounts_source = Arc::new(source);
         self
     }
 
@@ -248,6 +258,23 @@ impl Store {
         Ok(self.snapshot_from(&loaded))
     }
 
+    /// Lê e resume o arquivo sem consultar o OpenCode (contas do `/connect` ficam vazias).
+    /// É rápido e não depende de processo externo; a interface preenche as contas à parte.
+    pub fn snapshot_local(&self) -> Result<Snapshot, StudioError> {
+        let loaded = self.load()?;
+        let summary = summarize_config(&loaded.doc);
+        let policy_count = summary.policy_count;
+        Ok(Snapshot {
+            path: loaded.path.clone(),
+            exists: loaded.exists,
+            hash: sha256_hex(&loaded.text),
+            text: loaded.text,
+            summary,
+            accounts: Vec::new(),
+            policy_count,
+        })
+    }
+
     fn check_hash(&self, loaded: &LoadedConfig, base_hash: &str) -> Result<(), StudioError> {
         if base_hash.is_empty() {
             return Ok(());
@@ -287,15 +314,17 @@ impl Store {
             (self.reloader)()
         };
 
-        let accounts = (self.accounts_source)().unwrap_or_default();
+        // A consulta de contas (`opencode auth list`) é um processo externo e fica fora
+        // da gravação: quem chama mantém as contas já conhecidas ou consulta em segundo plano.
+        let policy_count = summary.policy_count;
         let snapshot = Snapshot {
             path: self.config_path.clone(),
             exists: true,
             hash: sha256_hex(new_text),
             text: new_text.to_string(),
             summary,
-            accounts,
-            policy_count: crate::domain::summarize_config(&doc).policy_count,
+            accounts: Vec::new(),
+            policy_count,
         };
         Ok(MutationResult {
             snapshot,
@@ -553,6 +582,61 @@ impl Store {
         Ok(result)
     }
 
+    /// Oculta ou mostra vários modelos de um provedor numa única gravação (um backup, uma recarga).
+    /// IDs que não existem mais são ignorados.
+    pub fn set_models_disabled(
+        &self,
+        provider_id: &str,
+        model_ids: &[String],
+        disabled: bool,
+        base_hash: &str,
+    ) -> Result<MutationResult, StudioError> {
+        let (result, _) = self.mutate(base_hash, |loaded| {
+            config_file::require_provider(&loaded.doc, provider_id)?;
+            let text = config_file::set_models_disabled_text(
+                &loaded.text,
+                provider_id,
+                model_ids,
+                disabled,
+                &self.config_path,
+            )?;
+            Ok((text, Vec::new(), None, ()))
+        })?;
+        Ok(result)
+    }
+
+    /// Exclui vários modelos de um provedor numa única gravação (um backup, uma recarga).
+    /// IDs que não existem mais são ignorados.
+    pub fn delete_models(
+        &self,
+        provider_id: &str,
+        model_ids: &[String],
+        base_hash: &str,
+    ) -> Result<MutationResult, StudioError> {
+        let (result, removed_count) = self.mutate(base_hash, |loaded| {
+            let provider = config_file::require_provider(&loaded.doc, provider_id)?;
+            let models = provider.get("models").and_then(|m| m.as_object());
+            let removed = model_ids
+                .iter()
+                .filter(|id| models.map(|m| m.contains_key(id.as_str())).unwrap_or(false))
+                .count();
+            let text = config_file::remove_models_text(
+                &loaded.text,
+                provider_id,
+                model_ids,
+                &self.config_path,
+            )?;
+            Ok((text, Vec::new(), None, removed))
+        })?;
+        Ok(MutationResult {
+            removed: Some(RemovedInfo {
+                id: provider_id.to_string(),
+                models: removed_count,
+            }),
+            ..result
+        })
+    }
+
     // ---------------- Modelo padrão ----------------
 
     pub fn set_default_model(
@@ -691,6 +775,12 @@ impl Store {
         (self.reloader)()
     }
 
+    /// Consulta as contas do `/connect` agora (normalmente `opencode auth list`).
+    /// É uma chamada bloqueante: a interface nativa roda isto numa thread de fundo.
+    pub fn refresh_accounts(&self) -> Option<Vec<ProviderAccounts>> {
+        (self.accounts_source)()
+    }
+
     pub fn config_dir(&self) -> &Path {
         self.config_path.parent().unwrap_or_else(|| Path::new("."))
     }
@@ -723,7 +813,7 @@ mod tests {
         fs::write(&path, FIXTURE).unwrap();
         let store = Store::new(path.clone())
             .with_no_reload(true)
-            .with_accounts(Box::new(|| None));
+            .with_accounts(|| None);
         (store, dir)
     }
 
@@ -888,7 +978,7 @@ mod tests {
         .unwrap();
         let store = Store::new(path.clone())
             .with_no_reload(true)
-            .with_accounts(Box::new(|| None));
+            .with_accounts(|| None);
         let snap = store.snapshot().unwrap();
         assert!(!snap.summary.providers[0].enabled);
         assert_eq!(snap.summary.providers[0].denied_by, Some("policy"));
@@ -1133,7 +1223,7 @@ mod tests {
         .unwrap();
         let store = Store::new(path.clone())
             .with_no_reload(true)
-            .with_accounts(Box::new(|| None));
+            .with_accounts(|| None);
         let snap = store.snapshot().unwrap();
         let r = store.delete_model("p", "only", &snap.hash).unwrap();
         let doc = config_file::parse_config(&fs::read_to_string(&path).unwrap(), &path).unwrap();
@@ -1261,15 +1351,15 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let c = calls.clone();
         let store = Store::new(path.clone())
-            .with_accounts(Box::new(|| None))
-            .with_reloader(Box::new(move || {
+            .with_accounts(|| None)
+            .with_reloader(move || {
                 c.fetch_add(1, Ordering::SeqCst);
                 ReloadResult {
                     ok: true,
                     skipped: false,
                     message: "Configuração recarregada".into(),
                 }
-            }));
+            });
         let snap = store.snapshot().unwrap();
         let r = store
             .add_model(
@@ -1312,7 +1402,7 @@ mod tests {
         let path = dir.join("opencode.jsonc");
         let store = Store::new(path.clone())
             .with_no_reload(true)
-            .with_accounts(Box::new(|| None));
+            .with_accounts(|| None);
         let snap = store.snapshot().unwrap();
         assert!(!snap.exists);
         let r = store
@@ -1333,7 +1423,7 @@ mod tests {
     #[test]
     fn contas_do_connect_sao_atribuidas() {
         let (store, dir) = store_with_fixture("accounts");
-        let store = store.with_accounts(Box::new(|| {
+        let store = store.with_accounts(|| {
             Some(vec![ProviderAccounts {
                 provider_id: "demo".into(),
                 accounts: vec![AccountInfo {
@@ -1343,10 +1433,207 @@ mod tests {
                     variable: String::new(),
                 }],
             }])
-        }));
+        });
         let snap = store.snapshot().unwrap();
         assert_eq!(snap.accounts.len(), 1);
         assert_eq!(snap.accounts[0].accounts[0].label, "principal");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn snapshot_local_nao_consulta_contas() {
+        let (store, dir) = store_with_fixture("local");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = store.with_accounts(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            Some(vec![ProviderAccounts {
+                provider_id: "demo".into(),
+                accounts: vec![AccountInfo {
+                    label: "principal".into(),
+                    method: "key".into(),
+                    is_credential: true,
+                    variable: String::new(),
+                }],
+            }])
+        });
+        let snap = store.snapshot_local().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "não deve chamar opencode");
+        assert!(snap.accounts.is_empty());
+        assert_eq!(snap.summary.providers.len(), 2);
+        assert!(snap.exists);
+        let refreshed = store.refresh_accounts().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(refreshed[0].accounts[0].label, "principal");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn mutacao_nao_consulta_contas() {
+        let (store, dir) = store_with_fixture("mut-no-accounts");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let c = calls.clone();
+        let store = store.with_accounts(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            None
+        });
+        let snap = store.snapshot_local().unwrap();
+        let r = store
+            .set_model_disabled("demo", "demo-model", true, &snap.hash)
+            .unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert!(r.snapshot.accounts.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn oculta_varios_modelos_numa_unica_gravacao() {
+        let (store, dir) = store_with_fixture("batch-hide");
+        let snap = store.snapshot_local().unwrap();
+        let ids = vec!["demo-model".to_string(), "nao-existe".to_string()];
+        let r = store
+            .set_models_disabled("demo", &ids, true, &snap.hash)
+            .unwrap();
+        let saved = fs::read_to_string(&store.config_path).unwrap();
+        assert!(saved.contains("// Exemplo de gateway"));
+        assert!(saved.contains("// Exemplo de gateway compatível com Anthropic."));
+        let doc = config_file::parse_config(&saved, &store.config_path).unwrap();
+        assert_eq!(
+            doc["providers"]["demo"]["models"]["demo-model"]["disabled"],
+            serde_json::json!(true)
+        );
+        assert_eq!(
+            doc["providers"]["demo"]["models"]["demo-model"]["name"],
+            serde_json::json!("Demo Model"),
+            "demais campos do modelo permanecem"
+        );
+        assert_eq!(
+            doc["providers"]["demo"]["models"]["demo-model"]["limit"]["context"],
+            serde_json::json!(128000)
+        );
+        let hidden = r
+            .snapshot
+            .summary
+            .providers
+            .iter()
+            .find(|p| p.id == "demo")
+            .unwrap()
+            .models
+            .iter()
+            .filter(|m| m.disabled)
+            .count();
+        assert_eq!(hidden, 2);
+        // um único backup para toda a operação em lote
+        assert_eq!(store.list_backups().len(), 1);
+
+        // mostrar de volta em lote
+        let r2 = store
+            .set_models_disabled(
+                "demo",
+                &["demo-model".to_string(), "demo-hidden".to_string()],
+                false,
+                &r.snapshot.hash,
+            )
+            .unwrap();
+        let doc = config_file::parse_config(
+            &fs::read_to_string(&store.config_path).unwrap(),
+            &store.config_path,
+        )
+        .unwrap();
+        assert_eq!(
+            doc["providers"]["demo"]["models"]["demo-model"],
+            serde_json::json!({"name": "Demo Model", "limit": {"context": 128000, "output": 16000}})
+        );
+        assert_eq!(
+            doc["providers"]["demo"]["models"]["demo-hidden"],
+            serde_json::json!({})
+        );
+        let _ = r2;
+        assert_eq!(store.list_backups().len(), 2);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn lote_sem_mudancas_nao_cria_backup() {
+        let (store, dir) = store_with_fixture("batch-noop");
+        let snap = store.snapshot_local().unwrap();
+        let before = fs::read_to_string(&store.config_path).unwrap();
+        let r = store
+            .set_models_disabled("demo", &["demo-hidden".to_string()], true, &snap.hash)
+            .unwrap();
+        assert_eq!(fs::read_to_string(&store.config_path).unwrap(), before);
+        assert!(r.report.backup_path.is_none());
+        assert_eq!(store.list_backups().len(), 0);
+        // provedor inexistente é erro
+        let err = store
+            .set_models_disabled("nao-existe", &["x".to_string()], true, &snap.hash)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::ProviderNotFound);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exclui_varios_modelos_numa_unica_gravacao() {
+        let (store, dir) = store_with_fixture("batch-delete");
+        let snap = store.snapshot_local().unwrap();
+        let ids = vec!["demo-model".to_string(), "demo-hidden".to_string()];
+        let r = store.delete_models("demo", &ids, &snap.hash).unwrap();
+        let saved = fs::read_to_string(&store.config_path).unwrap();
+        let doc = config_file::parse_config(&saved, &store.config_path).unwrap();
+        assert!(
+            doc["providers"]["demo"].get("models").is_none(),
+            "models vazio é removido"
+        );
+        assert!(
+            doc["providers"]["claude-demo"]["models"]
+                .get("claude-a")
+                .is_some()
+        );
+        assert!(saved.contains("// Exemplo de gateway"));
+        assert_eq!(r.removed.unwrap().models, 2);
+        assert_eq!(store.list_backups().len(), 1);
+        assert!(r.snapshot.summary.providers[0].models.is_empty());
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn exclui_lote_ignorando_inexistentes_e_respeitando_conflito() {
+        let (store, dir) = store_with_fixture("batch-delete-2");
+        let snap = store.snapshot_local().unwrap();
+        // muda o arquivo por fora -> conflito
+        let changed = fs::read_to_string(&store.config_path)
+            .unwrap()
+            .replace("Demo Gateway", "Outro");
+        fs::write(&store.config_path, &changed).unwrap();
+        let err = store
+            .delete_models("demo", &["demo-model".to_string()], &snap.hash)
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Conflict);
+        // com hash atualizado, remove só o que existe
+        let snap2 = store.snapshot_local().unwrap();
+        let r = store
+            .delete_models(
+                "demo",
+                &["demo-model".to_string(), "fantasma".to_string()],
+                &snap2.hash,
+            )
+            .unwrap();
+        assert_eq!(r.removed.unwrap().models, 1);
+        let doc = config_file::parse_config(
+            &fs::read_to_string(&store.config_path).unwrap(),
+            &store.config_path,
+        )
+        .unwrap();
+        assert!(
+            doc["providers"]["demo"]["models"]
+                .get("demo-model")
+                .is_none()
+        );
+        assert!(
+            doc["providers"]["demo"]["models"]
+                .get("demo-hidden")
+                .is_some()
+        );
         let _ = fs::remove_dir_all(dir);
     }
 }
