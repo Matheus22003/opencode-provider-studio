@@ -1,6 +1,6 @@
 {
   "name": "opencode-provider-studio",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Interface local para listar, ativar, desativar, editar, excluir e gerenciar provedores e modelos do OpenCode Desktop/CLI sem editar JSONC na mão.",
   "type": "module",
   "license": "MIT",
