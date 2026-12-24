@@ -46,6 +46,7 @@ O OpenCode já tem `/connect` para conectar contas e chaves e `/models` para esc
 | Editar modelo | nome, tipo, `modelID`, contexto, saída, ferramentas e variantes |
 | Ocultar / mostrar modelo | `"disabled": true` (some do seletor sem perder a configuração) |
 | Ações em lote | marque vários modelos de um provedor para ocultar, mostrar ou excluir de uma vez (uma gravação, um backup, uma recarga) |
+| Paginação de modelos | provedores com muitos modelos mostram 12 por página, com Anterior/Próxima, seletor de página e botão "Mostrar todos" |
 | Excluir modelo | remove a chave de `models` |
 | Escolher modelo padrão | campo `model` no topo do arquivo |
 | Backups | cópia automática antes de cada gravação, com restauração pela própria tela |

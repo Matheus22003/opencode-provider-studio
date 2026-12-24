@@ -15,7 +15,8 @@ use studio_core::store::{
 use studio_core::{ErrorCode, StudioError};
 
 const APP_TITLE: &str = "OpenCode Provider Studio";
-const MODEL_PREVIEW: usize = 12;
+/// Quantos modelos aparecem por página num provedor (o resto fica nas páginas seguintes).
+const MODEL_PAGE_SIZE: usize = 12;
 const KNOWN_PACKAGES: &[&str] = &[
     "@opencode/ai/providers/openai-compatible",
     "@opencode/ai/providers/anthropic-compatible",
@@ -186,6 +187,8 @@ struct StudioApp {
     search: String,
     open: std::collections::HashSet<String>,
     show_all: std::collections::HashSet<String>,
+    /// Página atual (0-based) de cada provedor com paginação de modelos.
+    page: std::collections::HashMap<String, usize>,
     modal: Modal,
     toasts: Vec<ToastMessage>,
     notice: Option<Notice>,
@@ -254,6 +257,7 @@ fn main() {
         search: String::new(),
         open: std::collections::HashSet::new(),
         show_all: std::collections::HashSet::new(),
+        page: std::collections::HashMap::new(),
         modal: Modal::None,
         toasts: Vec::new(),
         notice: None,
@@ -311,6 +315,7 @@ impl StudioApp {
             .collect();
         self.open.retain(|id| ids.contains(id));
         self.show_all.retain(|id| ids.contains(id));
+        self.page.retain(|id, _| ids.contains(id));
         self.selected.retain(|(provider_id, model_id)| {
             snap.summary
                 .providers
@@ -1717,19 +1722,22 @@ impl StudioApp {
             return;
         }
 
-        let show_all =
-            self.show_all.contains(&provider.id) || provider.models.len() <= MODEL_PREVIEW;
-        let shown = if show_all {
-            provider.models.len()
+        // Paginação: 12 por página; provedores pequenos mostram tudo de uma vez.
+        // `show_all` (antigo link "Mostrar todos") continua valendo como "sem paginação".
+        let total = provider.models.len();
+        let pages = total.div_ceil(MODEL_PAGE_SIZE).max(1);
+        let show_all = self.show_all.contains(&provider.id) || total <= MODEL_PAGE_SIZE;
+        let mut page = if show_all {
+            0
         } else {
-            MODEL_PREVIEW
+            (*self.page.get(&provider.id).unwrap_or(&0)).min(pages - 1)
         };
-        let shown_ids: Vec<String> = provider
-            .models
-            .iter()
-            .take(shown)
-            .map(|m| m.id.clone())
-            .collect();
+        let start = if show_all { 0 } else { page * MODEL_PAGE_SIZE };
+        let shown = if show_all { total } else { MODEL_PAGE_SIZE };
+        let shown_models: Vec<&studio_core::domain::ModelSummary> =
+            provider.models.iter().skip(start).take(shown).collect();
+        let shown_ids: Vec<String> = shown_models.iter().map(|m| m.id.clone()).collect();
+        let all_ids: Vec<String> = provider.models.iter().map(|m| m.id.clone()).collect();
         let selected_ids: Vec<String> = self
             .selected
             .iter()
@@ -1739,6 +1747,123 @@ impl StudioApp {
         let selected_count = selected_ids.len();
         let all_selected = selected_count == shown_ids.len();
         let some_selected = selected_count > 0 && !all_selected;
+        let total_selected = self
+            .selected
+            .iter()
+            .filter(|(pid, mid)| pid == &provider.id && all_ids.contains(mid))
+            .count();
+
+        // Paginação acima da lista (sempre visível, mesmo com 80+ modelos) e opção de mostrar tudo.
+        let mut new_page: Option<usize> = None;
+        let mut show_all_clicked = false;
+        let mut paginate_clicked = false;
+        if total > MODEL_PAGE_SIZE {
+            Frame::new()
+                .fill(theme::BG)
+                .stroke(Stroke::new(1.0_f32, theme::BORDER))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::symmetric(10, 5))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if show_all {
+                            ui.label(
+                                RichText::new(format!("Mostrando todos os {total} modelos"))
+                                    .font(theme::small_font())
+                                    .color(theme::TEXT_MUTED),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(format!(
+                                            "Voltar à paginação ({pages} páginas)"
+                                        ))
+                                        .font(theme::tiny_font()),
+                                    )
+                                    .fill(Color32::TRANSPARENT),
+                                )
+                                .clicked()
+                            {
+                                paginate_clicked = true;
+                            }
+                        } else {
+                            let first = start + 1;
+                            let last = (start + shown_ids.len()).min(total);
+                            ui.label(
+                                RichText::new(format!(
+                                    "Mostrando {first}–{last} de {total} modelos"
+                                ))
+                                .font(theme::small_font())
+                                .color(theme::TEXT_MUTED),
+                            );
+                            ui.label(
+                                RichText::new(format!("· página {} de {pages}", page + 1))
+                                    .font(theme::small_font())
+                                    .color(theme::TEXT_FAINT),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new(format!("Mostrar todos ({total})"))
+                                                    .font(theme::tiny_font()),
+                                            )
+                                            .fill(theme::BG_SOFT),
+                                        )
+                                        .on_hover_text(
+                                            "Desliga a paginação deste provedor e lista todos os modelos de uma vez",
+                                        )
+                                        .clicked()
+                                    {
+                                        show_all_clicked = true;
+                                    }
+                                    let next = ui.add_enabled(
+                                        page + 1 < pages,
+                                        egui::Button::new(
+                                            RichText::new("Próxima ›").font(theme::tiny_font()),
+                                        )
+                                        .fill(theme::BG_SOFT),
+                                    );
+                                    if next.clicked() && page + 1 < pages {
+                                        new_page = Some(page + 1);
+                                    }
+                                    let prev = ui.add_enabled(
+                                        page > 0,
+                                        egui::Button::new(
+                                            RichText::new("‹ Anterior").font(theme::tiny_font()),
+                                        )
+                                        .fill(theme::BG_SOFT),
+                                    );
+                                    if prev.clicked() && page > 0 {
+                                        new_page = Some(page - 1);
+                                    }
+                                    let mut jump = page;
+                                    egui::ComboBox::from_id_salt(("page-pick", &provider.id))
+                                        .selected_text(format!("Página {} de {pages}", page + 1))
+                                        .width(150.0)
+                                        .show_ui(ui, |ui| {
+                                            for p in 0..pages {
+                                                let first = p * MODEL_PAGE_SIZE + 1;
+                                                let last =
+                                                    ((p + 1) * MODEL_PAGE_SIZE).min(total);
+                                                ui.selectable_value(
+                                                    &mut jump,
+                                                    p,
+                                                    format!("Página {} ({first}–{last})", p + 1),
+                                                );
+                                            }
+                                        });
+                                    if jump != page {
+                                        new_page = Some(jump);
+                                    }
+                                },
+                            );
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
 
         // Barra de seleção em lote: marcar todos os visíveis + ações
         let mut batch_action: Option<BatchAction> = None;
@@ -1750,12 +1875,17 @@ impl StudioApp {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let mut select_all = all_selected;
+                    let scope = if show_all {
+                        format!("os {total} modelos")
+                    } else {
+                        format!("os {} modelos desta página", shown_ids.len())
+                    };
                     let resp = ui
                         .add(Checkbox::new(&mut select_all).partial(some_selected))
                         .on_hover_text(if all_selected {
-                            "Desmarcar todos os modelos visíveis"
+                            format!("Desmarcar {scope}")
                         } else {
-                            "Marcar todos os modelos visíveis"
+                            format!("Marcar {scope}")
                         });
                     if resp.changed() {
                         if select_all {
@@ -1770,7 +1900,19 @@ impl StudioApp {
                     }
                     ui.label(
                         RichText::new(if selected_count == 0 {
-                            "Selecionar em lote".to_string()
+                            if total_selected > 0 {
+                                format!(
+                                    "{total_selected} selecionado{} em outra página",
+                                    if total_selected == 1 { "" } else { "s" }
+                                )
+                            } else {
+                                "Selecionar em lote".to_string()
+                            }
+                        } else if total_selected != selected_count {
+                            format!(
+                                "{selected_count} de {} nesta página · {total_selected} no total",
+                                shown_ids.len()
+                            )
                         } else {
                             format!(
                                 "{selected_count} de {} selecionado{}",
@@ -1779,17 +1921,25 @@ impl StudioApp {
                             )
                         })
                         .font(theme::small_font())
-                        .color(if selected_count == 0 {
+                        .color(if total_selected == 0 {
                             theme::TEXT_FAINT
                         } else {
                             theme::ACCENT_HOVER
                         }),
                     );
 
-                    if selected_count > 0 {
+                    if total_selected > 0 {
+                        // Os botões agem sobre TODOS os selecionados do provedor (inclusive de outras páginas);
+                        // o diálogo de exclusão lista todos.
+                        let all_selected_ids: Vec<String> = self
+                            .selected
+                            .iter()
+                            .filter(|(pid, mid)| pid == &provider.id && all_ids.contains(mid))
+                            .map(|(_, mid)| mid.clone())
+                            .collect();
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let delete_btn = egui::Button::new(
-                                RichText::new(format!("Excluir ({selected_count})"))
+                                RichText::new(format!("Excluir ({total_selected})"))
                                     .font(theme::tiny_font())
                                     .color(Color32::from_rgb(0xfc, 0xa5, 0xa5)),
                             )
@@ -1797,10 +1947,12 @@ impl StudioApp {
                             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(0x7f, 0x35, 0x3a)));
                             if ui
                                 .add(delete_btn)
-                                .on_hover_text("Excluir os modelos selecionados")
+                                .on_hover_text(
+                                    "Excluir todos os modelos selecionados deste provedor",
+                                )
                                 .clicked()
                             {
-                                batch_action = Some(BatchAction::Delete(selected_ids.clone()));
+                                batch_action = Some(BatchAction::Delete(all_selected_ids.clone()));
                             }
                             if ui
                                 .add(
@@ -1812,7 +1964,7 @@ impl StudioApp {
                                 .on_hover_text("Tirar o disabled: true dos selecionados")
                                 .clicked()
                             {
-                                batch_action = Some(BatchAction::Show(selected_ids.clone()));
+                                batch_action = Some(BatchAction::Show(all_selected_ids.clone()));
                             }
                             if ui
                                 .add(
@@ -1824,7 +1976,7 @@ impl StudioApp {
                                 .on_hover_text("Marcar os selecionados como disabled: true")
                                 .clicked()
                             {
-                                batch_action = Some(BatchAction::Hide(selected_ids.clone()));
+                                batch_action = Some(BatchAction::Hide(all_selected_ids.clone()));
                             }
                             if ui
                                 .add(
@@ -1851,7 +2003,7 @@ impl StudioApp {
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::symmetric(2, 2))
             .show(ui, |ui| {
-                for (index, model) in provider.models.iter().take(shown).enumerate() {
+                for (index, model) in shown_models.iter().enumerate() {
                     if index > 0 {
                         ui.separator();
                     }
@@ -1876,6 +2028,13 @@ impl StudioApp {
                 self.modal = Modal::Model(ModelForm::new(provider, Some(model)));
             }
         }
+        if show_all_clicked {
+            self.show_all.insert(provider.id.clone());
+        }
+        if paginate_clicked {
+            self.show_all.remove(&provider.id);
+            self.page.insert(provider.id.clone(), 0);
+        }
         if let Some(action) = batch_action {
             match action {
                 BatchAction::Hide(ids) => self.batch_hide(&provider.id, ids, true),
@@ -1886,10 +2045,13 @@ impl StudioApp {
                     }
                 }
                 BatchAction::Clear => {
-                    self.selected
-                        .retain(|(pid, mid)| pid != &provider.id || !shown_ids.contains(mid));
+                    self.selected.retain(|(pid, _)| pid != &provider.id);
                 }
             }
+        }
+        if let Some(target) = new_page {
+            page = target;
+            self.page.insert(provider.id.clone(), page);
         }
     }
 

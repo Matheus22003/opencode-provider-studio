@@ -1,0 +1,249 @@
+{
+  "model": "big/model-01",
+  "providers": {
+    "big": {
+      "name": "Provedor Grande",
+      "env": [
+        "BIG_API_KEY"
+      ],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://big.example/v1"
+      },
+      "models": {
+        "model-01": {
+          "name": "Model 01",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-02": {
+          "name": "Model 02",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-03": {
+          "name": "Model 03",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-04": {
+          "name": "Model 04",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-05": {
+          "name": "Model 05",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-06": {
+          "name": "Model 06",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-07": {
+          "name": "Model 07",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-08": {
+          "name": "Model 08",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-09": {
+          "name": "Model 09",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-10": {
+          "name": "Model 10",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-11": {
+          "name": "Model 11",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-12": {
+          "name": "Model 12",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-13": {
+          "name": "Model 13",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-14": {
+          "name": "Model 14",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-15": {
+          "name": "Model 15",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-16": {
+          "name": "Model 16",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-17": {
+          "name": "Model 17",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-18": {
+          "name": "Model 18",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-19": {
+          "name": "Model 19",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-20": {
+          "name": "Model 20",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-21": {
+          "name": "Model 21",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-22": {
+          "name": "Model 22",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-23": {
+          "name": "Model 23",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-24": {
+          "name": "Model 24",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-25": {
+          "name": "Model 25",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-26": {
+          "name": "Model 26",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-27": {
+          "name": "Model 27",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-28": {
+          "name": "Model 28",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-29": {
+          "name": "Model 29",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-30": {
+          "name": "Model 30",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-31": {
+          "name": "Model 31",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-32": {
+          "name": "Model 32",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        },
+        "model-33": {
+          "name": "Model 33",
+          "limit": {
+            "context": 128000,
+            "output": 16000
+          }
+        }
+      }
+    }
+  },
+  "policies": []
+}

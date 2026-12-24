@@ -46,6 +46,7 @@ OpenCode already has `/connect` to connect accounts and API keys and `/models` t
 | Edit model | name, type, `modelID`, context, output, tools and variants |
 | Hide / show model | `"disabled": true` (disappears from the picker without losing its config) |
 | Batch actions | tick several models in a provider to hide, show or delete them all at once (one write, one backup, one reload) |
+| Model list paging | providers with many models show 12 per page with Previous/Next, a page picker and a "Show all" toggle |
 | Delete model | removes the key from `models` |
 | Pick default model | `model` field at the top of the file |
 | Backups | automatic copy before every write, restorable from the UI |
