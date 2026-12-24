@@ -114,11 +114,36 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          BASE="https://github.com/${GITHUB_REPOSITORY}"
+          CHANGES=$(gh api "repos/${GITHUB_REPOSITORY}/releases/generate-notes" -f tag_name="${GITHUB_REF_NAME}" --jq .body)
+          NOTES="release-notes.md"
+          {
+            echo "Two flavors of the same tool: the **native Rust app** (downloads below) and the **Node.js web version** (\`npx --yes github:Matheus22003/opencode-provider-studio\`)."
+            echo
+            echo "### Downloads — native app (${GITHUB_REF_NAME})"
+            echo
+            echo "| Platform | File |"
+            echo "| --- | --- |"
+            echo "| Windows x86_64 | \`opencode-provider-studio-${VERSION}-windows-x86_64.zip\` |"
+            echo "| Linux x86_64 | \`opencode-provider-studio-${VERSION}-linux-x86_64.tar.gz\` |"
+            echo "| macOS Apple Silicon | \`opencode-provider-studio-${VERSION}-macos-arm64.tar.gz\` |"
+            echo "| macOS Intel | \`opencode-provider-studio-${VERSION}-macos-x86_64.tar.gz\` |"
+            echo
+            echo "Extract and run \`opencode-provider-studio\`. Binaries are not code-signed yet (Windows SmartScreen / macOS Gatekeeper may ask for confirmation). Every write creates a backup and preserves comments in \`opencode.jsonc\`; the app never stores or edits API keys."
+            echo
+            echo "Docs: [README (English)](${BASE}/blob/${GITHUB_REF_NAME}/README.md) · [README (Português)](${BASE}/blob/${GITHUB_REF_NAME}/README.pt-BR.md)"
+            echo
+            echo "### Changes"
+            echo
+            echo "${CHANGES}"
+          } > "$NOTES"
           ls -la dist
           if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+            gh release edit "$GITHUB_REF_NAME" --notes-file "$NOTES"
           else
-            gh release create "$GITHUB_REF_NAME" dist/* --title "OpenCode Provider Studio $GITHUB_REF_NAME" --generate-notes
+            gh release create "$GITHUB_REF_NAME" dist/* --title "OpenCode Provider Studio ${GITHUB_REF_NAME}" --notes-file "$NOTES"
           fi
 
   npm:
