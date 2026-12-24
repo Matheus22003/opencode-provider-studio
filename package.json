@@ -1,0 +1,51 @@
+{
+  "name": "opencode-provider-studio",
+  "version": "0.1.0",
+  "description": "Interface local para listar, ativar, desativar, editar, excluir e gerenciar provedores e modelos do OpenCode Desktop/CLI sem editar JSONC na mão.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "opencode-provider-studio": "bin/cli.mjs"
+  },
+  "files": [
+    "bin",
+    "public",
+    "src",
+    "docs/screenshot.png",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "opencode",
+    "providers",
+    "models",
+    "jsonc",
+    "gui",
+    "ollama",
+    "anthropic",
+    "openai"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "start": "node bin/cli.mjs",
+    "test": "node --test test/*.test.mjs",
+    "test:ui": "node --test test/ui.test.mjs"
+  },
+  "dependencies": {
+    "jsonc-parser": "3.3.1"
+  },
+  "devDependencies": {
+    "jsdom": "^31.3.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Matheus22003/opencode-provider-studio.git"
+  },
+  "bugs": {
+    "url": "https://github.com/Matheus22003/opencode-provider-studio/issues"
+  },
+  "homepage": "https://github.com/Matheus22003/opencode-provider-studio#readme",
+  "author": "Matheus de Oliveira Simões (https://github.com/Matheus22003)"
+}

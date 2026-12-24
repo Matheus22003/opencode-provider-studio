@@ -1,0 +1,6 @@
+# Normaliza finais de linha nos arquivos de texto do repositório.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.ico binary

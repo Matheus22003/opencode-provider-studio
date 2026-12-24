@@ -1,0 +1,42 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+
+  // Modelo padrão ao abrir o OpenCode.
+  "model": "demo/demo-model",
+
+  "providers": {
+    // Exemplo de gateway compatível com OpenAI.
+    "demo": {
+      "name": "Demo Gateway",
+      "env": ["DEMO_API_KEY"],
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "https://api.demo.example/v1"
+      },
+      "models": {
+        "demo-model": {
+          "name": "Demo Model",
+          "limit": { "context": 128000, "output": 16000 }
+        },
+        "demo-hidden": { "disabled": true }
+      }
+    },
+    // Exemplo de gateway compatível com Anthropic.
+    "claude-demo": {
+      "name": "Claude Demo",
+      "env": ["CLAUDE_DEMO_API_KEY"],
+      "package": "@opencode/ai/providers/anthropic-compatible",
+      "settings": { "baseURL": "https://claude.demo.example/v1" },
+      "models": {
+        "claude-a": {},
+        "claude-b": { "disabled": true }
+      }
+    }
+  },
+  "agent": {
+    "build": { "options": { "store": false } }
+  },
+  "policies": [
+    { "action": "provider.use", "resource": "openai", "effect": "deny" }
+  ]
+}
