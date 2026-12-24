@@ -7,7 +7,7 @@
 **Gerencie os provedores e modelos do OpenCode com botões, não com JSON na mão.**
 
 [![CI](https://github.com/Matheus22003/opencode-provider-studio/actions/workflows/ci.yml/badge.svg)](https://github.com/Matheus22003/opencode-provider-studio/actions/workflows/ci.yml)
-[![CI (Rust)](https://github.com/Matheus22003/opencode-provider-studio/actions/workflows/ci-rust.yml/badge.svg?branch=rust)](https://github.com/Matheus22003/opencode-provider-studio/actions/workflows/ci-rust.yml)
+[![CI (Rust)](https://github.com/Matheus22003/opencode-provider-studio/actions/workflows/ci-rust.yml/badge.svg?branch=main)](https://github.com/Matheus22003/opencode-provider-studio/actions/workflows/ci-rust.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A520-3c873a.svg)](package.json)
 [![Rust](https://img.shields.io/badge/rust-%E2%89%A51.92-orange.svg)](Cargo.toml)
@@ -147,7 +147,7 @@ Extraia e execute `opencode-provider-studio` (`opencode-provider-studio.exe` no 
 ### Compilar e rodar (a partir do código)
 
 ```bash
-git clone -b rust https://github.com/Matheus22003/opencode-provider-studio.git
+git clone https://github.com/Matheus22003/opencode-provider-studio.git
 cd opencode-provider-studio
 cargo build --release -p studio-app
 ./target/release/opencode-provider-studio
