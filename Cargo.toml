@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/studio-core", "crates/studio-app"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Nativo (sem navegador) para gerenciar provedores e modelos do OpenCode."
+repository = "https://github.com/Matheus22003/opencode-provider-studio"
+authors = ["Matheus de Oliveira Simões (https://github.com/Matheus22003)"]
+
+[workspace.dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+jsonc-parser = { version = "0.34", features = ["cst", "serde", "serde_json"] }
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = true

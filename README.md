@@ -16,6 +16,8 @@
 
 ---
 
+> **Novidade: versão nativa em Rust (branch `rust`).** O mesmo Studio agora existe como um executável único para Windows, Linux e macOS — sem navegador, sem servidor e sem Node em tempo de execução. Interface em egui/eframe, binário de ~3,5 MB. Veja [Versão nativa em Rust](#versão-nativa-em-rust).
+
 ## Por que existe
 
 O OpenCode já tem `/connect` para conectar contas e chaves e `/models` para escolher o modelo da sessão — mas criar e editar provedores, adicionar ou remover modelos, ocultar modelos e ativar/desativar provedores ainda acontece no `opencode.jsonc`. O **OpenCode Provider Studio** transforma isso em uma página local com busca, interruptores, formulários, confirmações e backup automático.
@@ -125,6 +127,64 @@ test/              domínio, servidor/HTTP e interface (JSDOM)
 - **Conflitos:** cada mutação envia o SHA-256 do arquivo que a página leu. Se o arquivo mudou por fora nesse meio-tempo, a gravação é recusada com `409`, a lista é recarregada e você revê antes de tentar de novo.
 - **Políticas de provedor:** desativar acrescenta `{ "action": "provider.use", "resource": "<id>", "effect": "deny" }` ao fim de `policies`. Ativar remove as regras explícitas do provedor; se uma política ampla ainda bloquear (ex.: `resource: "*"`), o Studio acrescenta uma exceção `allow` para ele.
 - **Provedor do catálogo embutido:** blocos sem `package` e sem `settings.baseURL` são tratados como provedores do catálogo do OpenCode; o formulário não exige URL/pacote para eles.
+
+
+## Versão nativa em Rust
+
+A branch `rust` traz o **OpenCode Provider Studio** como aplicativo desktop nativo, com a mesma paridade funcional da versão web:
+
+- Sem navegador, sem servidor HTTP e **sem Node em tempo de execução** — um único executável.
+- Interface escura em egui/eframe 0.33 (glow/OpenGL), com cartões, interruptores, formulários, confirmações, backups e notificações.
+- Mesmas garantias: edição cirúrgica do JSONC (comentários, indentação e quebras de linha preservados), backup automático, escrita atômica, detecção de conflito por SHA-256 e recarga via `opencode reload`.
+- Nunca guarda nem edita chaves de API: só nomes de variáveis (`env`) e referências `{env:...}`.
+
+![Captura do app nativo em Rust](docs/screenshot-rust.png)
+
+### Compilar e rodar
+
+```bash
+git clone -b rust https://github.com/Matheus22003/opencode-provider-studio.git
+cd opencode-provider-studio
+cargo build --release -p studio-app
+./target/release/opencode-provider-studio
+```
+
+No Windows o binário fica em `target\release\opencode-provider-studio.exe`.
+
+### Opções
+
+| Opção | Para quê |
+| --- | --- |
+| `-c, --config <caminho>` | editar outro `opencode.jsonc` (padrão: o global, `~/.config/opencode/opencode.jsonc` ou `opencode.json`) |
+| `--no-backup` | não criar o arquivo `.bak` antes de gravar |
+| `--no-reload` | não chamar `opencode reload` depois de gravar |
+| `--dry-run` | simular: valida e mostra o resultado sem gravar nada |
+| `-h, --help` | mostra a ajuda |
+
+Atalhos dentro do app: `F5` relê o arquivo do disco; `Esc` fecha o modal aberto.
+
+### Estrutura Rust
+
+```
+Cargo.toml                 workspace
+crates/
+  studio-core/             lógica pura (testável, sem UI)
+    src/config_file.rs     JSONC via CST, backup, escrita atômica
+    src/domain.rs          validação, políticas provider.use, resumo, blocos JSON
+    src/store.rs           operações de alto nível, conflito por hash, opencode reload/auth
+    src/text.rs            formatação de tokens, datas, caminhos e SHA-256
+  studio-app/              app nativo egui/eframe
+    src/main.rs            telas, modais, toasts e fluxo de estado
+    src/theme.rs           paleta e estilos
+    src/icons.rs           ícones vetoriais desenhados no painter
+test/fixtures/             fixture compartilhado com a versão web
+```
+
+```bash
+cargo test -p studio-core   # 36 testes: domínio, JSONC, store, backups, conflito
+cargo build -p studio-app   # app de desenvolvimento
+cargo build --release -p studio-app
+```
 
 ## Desenvolvimento
 
